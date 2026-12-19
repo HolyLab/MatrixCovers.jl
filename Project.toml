@@ -22,7 +22,7 @@ MatrixCoversUnitfulExt = "Unitful"
 
 [compat]
 Aqua = "0.8"
-DoubleFloats = "1"
+DoubleFloats = "1, 2.0"
 ExplicitImports = "1.15"
 HiGHS = "1"
 Ipopt = "1"
