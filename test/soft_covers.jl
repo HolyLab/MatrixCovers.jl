@@ -489,6 +489,42 @@ end
     @test first(soft_symcover!(AbsLog{2}(), a0, Ssp)) == a
 end
 
+@testset "iterative soft AbsLog{2} is covariant to roundoff" begin
+    # `fillbudget=0` selects the forest preconditioner, under which LSQR stops at
+    # its tolerance after many iterations. Starting it from a covariant point makes
+    # the iterates, and so the iteration count and result, covariant.
+    rng = StableRNG(1)
+    n = 100
+    T = spdiagm(0 => exp.(4 .* randn(rng, n)), 1 => exp.(4 .* randn(rng, n - 1)),
+                2 => exp.(4 .* randn(rng, n - 2)))
+    S = T + T' - spdiagm(0 => diag(T))
+    d = 2.0 .^ rand(rng, -30:30, n)
+    a, stats = soft_symcover(AbsLog{2}(), S; fillbudget=0)
+    aD, statsD = soft_symcover(AbsLog{2}(), d .* S .* d'; fillbudget=0)
+    @test stats.precond === :forest
+    @test stats.lsqriters > 2
+    @test statsD.lsqriters == stats.lsqriters
+    @test aD ≈ d .* a rtol=1e-12
+end
+
+@testset "iterative soft asymmetric AbsLog{2} is covariant to roundoff" begin
+    # As above. From a zero start, rescaling changes the result of this problem
+    # by about 1e-10.
+    rng = StableRNG(1)
+    m, n = 90, 100
+    A = sprand(rng, m, n, 0.1, (r, k) -> exp.(4 .* randn(r, k))) +
+        sparse(1:m, 1:m, exp.(4 .* randn(rng, m)), m, n)
+    dr = 2.0 .^ rand(rng, -30:30, m)
+    dc = 2.0 .^ rand(rng, -30:30, n)
+    a, b, stats = soft_cover(AbsLog{2}(), A; fillbudget=0)
+    aD, bD, statsD = soft_cover(AbsLog{2}(), dr .* A .* dc'; fillbudget=0)
+    @test stats.precond === :forest
+    @test stats.lsqriters > 2
+    @test statsD.lsqriters == stats.lsqriters
+    is, js, _ = findnz(A)
+    @test maximum(abs, log.((aD[is] .* bD[js]) ./ (dr[is] .* a[is] .* b[js] .* dc[js]))) < 2e-11
+end
+
 @testset "soft_symcover!/soft_cover! refiners" begin
     Asym = [4.0 1.0 0.5; 1.0 3.0 1.0; 0.5 1.0 2.5]
     Agen = [1.0 2.0 0.5; 0.25 3.0 1.0]
