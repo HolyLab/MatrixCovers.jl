@@ -443,9 +443,21 @@ end
 #
 # Returns the row support counts.
 function _sym_unconstrained!(a::AbstractVector{T}, foreach_entries::F) where {T,F}
-    ax = eachindex(a)
+    loga = similar(a, T)
+    nza = _sym_unconstrained_log!(loga, foreach_entries)
+    for i in eachindex(a, loga)
+        # Keep supported scales positive when `exp` underflows.
+        a[i] = iszero(nza[i]) ? zero(T) : max(exp(loga[i]), floatmin(T))
+    end
+    return nza
+end
+
+# The start of `_sym_unconstrained!` as log scales, zero on unsupported rows.
+# Returns the row support counts.
+function _sym_unconstrained_log!(loga::AbstractVector{T}, foreach_entries::F) where {T,F}
+    ax = eachindex(loga)
     nza = _fill(0, ax)
-    logref = fill!(similar(a, T), T(NaN))   # NaN marks a row without a reference
+    logref = fill!(similar(loga, T), T(NaN))   # NaN marks a row without a reference
     foreach_entries() do i, j, lv
         nza[i] += 1
         if i == j
@@ -456,7 +468,7 @@ function _sym_unconstrained!(a::AbstractVector{T}, foreach_entries::F) where {T,
     end
     nmissing = count(i -> !iszero(nza[i]) && isnan(logref[i]), ax)
     _sym_reference!(logref, foreach_entries, nmissing)
-    loga = fill!(similar(a, T), zero(T))
+    fill!(loga, zero(T))
     foreach_entries() do i, j, lv
         l = lv - logref[i] - logref[j]
         loga[i] += l
@@ -465,7 +477,7 @@ function _sym_unconstrained!(a::AbstractVector{T}, foreach_entries::F) where {T,
     nztotal = sum(nza)
     halfmu = iszero(nztotal) ? zero(T) : sum(loga) / (2 * nztotal)
     for i in ax
-        a[i] = _uncon_scale(loga[i], nza[i], halfmu, logref[i])
+        loga[i] = iszero(nza[i]) ? zero(T) : loga[i] / nza[i] - halfmu + logref[i]
     end
     return nza
 end
@@ -817,7 +829,6 @@ _complete_support(sup::FlatSupport, m::Int, n::Int) = length(sup.lv) == m * n
 function covariant_start!(a::AbstractVector, b::AbstractVector, sup::FlatSupport;
                           fname::Symbol=:cover, hint::String="")
     T = float(promote_type(eltype(a), eltype(b)))
-    is, js, lv = sup.is, sup.js, sup.lv
     axa, axb = eachindex(a), eachindex(b)
     m, n = length(axa), length(axb)
     if _complete_support(sup, m, n)
@@ -825,12 +836,42 @@ function covariant_start!(a::AbstractVector, b::AbstractVector, sup::FlatSupport
         unconstrained_min!(AbsLog{2}(), a, b, sup)
         return a, b
     end
+    α, β, na, nb = _covariant_start_log(sup, axa, axb, T)
+    _check_representable(α, p -> na[p] > 0, β, q -> nb[q] > 0, T, fname; gauge=true, hint)
+    for (p, i) in enumerate(axa)
+        a[i] = iszero(na[p]) ? zero(T) : max(exp(α[p]), floatmin(T))
+    end
+    for (q, j) in enumerate(axb)
+        b[j] = iszero(nb[q]) ? zero(T) : max(exp(β[q]), floatmin(T))
+    end
+    return a, b
+end
+
+# The start of `covariant_start!` as log scales by position, zero on unsupported
+# rows and columns. `sup` must have been built over a matrix with axes
+# `(axa, axb)`. Returns `α`, `β` and the row and column support counts.
+function _covariant_start_log(sup::FlatSupport, axa, axb, ::Type{T}) where {T}
+    is, js, lv = sup.is, sup.js, sup.lv
+    m, n = length(axa), length(axb)
     or, oc = first(axa) - 1, first(axb) - 1
     na = zeros(Int, m)
     nb = zeros(Int, n)
     for k in _eachindex(is, js, lv)
         na[is[k]-or] += 1
         nb[js[k]-oc] += 1
+    end
+    α = zeros(T, m)
+    β = zeros(T, n)
+    if _complete_support(sup, m, n)
+        # Geometric means solve the normal equations on complete support.
+        for k in _eachindex(is, js, lv)
+            α[is[k]-or] += lv[k]
+            β[js[k]-oc] += lv[k]
+        end
+        halfmu = isempty(lv) ? zero(T) : sum(α) / (2 * length(lv))
+        α .= α ./ n .- halfmu
+        β .= β ./ m .- halfmu
+        return α, β, na, nb
     end
     rowptr, rowent = _entry_groups(is, na, or)
     colptr, colent = _entry_groups(js, nb, oc)
@@ -853,17 +894,8 @@ function covariant_start!(a::AbstractVector, b::AbstractVector, sup::FlatSupport
             end
         end
     end
-    α = Vector{T}(undef, m)
-    β = Vector{T}(undef, n)
     _covariant_start!(α, β, na, nb, foreach_entries, foreach_neighbor)
-    _check_representable(α, p -> na[p] > 0, β, q -> nb[q] > 0, T, fname; gauge=true, hint)
-    for (p, i) in enumerate(axa)
-        a[i] = iszero(na[p]) ? zero(T) : max(exp(α[p]), floatmin(T))
-    end
-    for (q, j) in enumerate(axb)
-        b[j] = iszero(nb[q]) ? zero(T) : max(exp(β[q]), floatmin(T))
-    end
-    return a, b
+    return α, β, na, nb
 end
 
 # Refine the log scales by Jacobi-preconditioned CG on the normal equations for

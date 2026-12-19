@@ -1438,10 +1438,13 @@ _dense_factor_type(::Type{T}) where {T} = LinearAlgebra.LU{T,Matrix{T},Vector{In
 # With `zeroslack=false` the iteration stops at a stall at the penalty cap
 # instead of zeroing such multipliers, for callers that finish the solve by the
 # active-set method of `_polish_cover` or `_polish_symcover`.
+# With `x0 === nothing` the iteration starts from the unweighted least-squares
+# fit, whose iterative solvers start from `xfit` (zero when `nothing`). A
+# scale-covariant `xfit` keeps a fit that ends at its tolerance covariant.
 function _abslog2_auglag(sys::SupportSystem{T}, x0;
                                θ::Real, maxouter::Int, maxiter::Int, linsolve::Symbol, boost::Bool,
                                fillbudget::Real, flopbudget::Real, zeroslack::Bool,
-                               tol::Union{Real,Nothing}) where {T}
+                               tol::Union{Real,Nothing}, xfit=nothing) where {T}
     θ > 1 || throw(ArgumentError("θ must exceed 1; got $θ"))
     tol === nothing || (isfinite(tol) && tol >= 0) ||
         throw(ArgumentError("tol must be finite and nonnegative; got $tol"))
@@ -1851,7 +1854,7 @@ function _abslog2_auglag(sys::SupportSystem{T}, x0;
             return (Bfact[] \ f)::Vector{T}
         end
     end
-    x = x0 === nothing ? solve_weighted(zeros(T, N), nothing) : x0
+    x = x0 === nothing ? solve_weighted(xfit === nothing ? zeros(T, N) : xfit, nothing) : x0
     # Absolute thresholds preserve covariance under rescaling because the
     # residuals are logarithmic.
     vtol = tol === nothing ? AL_TOL_EPS * eps(T) : T(tol)
@@ -2098,7 +2101,16 @@ function _symcover_min_abslog2(A::AbstractMatrix; start=nothing, boost::Bool=tru
                            zeros(T, n))
     x0 = start === nothing ? nothing :
          T[hassupp[ip] ? log(T(start[i])) : zero(T) for (ip, i) in enumerate(ax)]
-    α, stats = _abslog2_auglag(sys, x0; θ, maxouter, maxiter, linsolve, boost, fillbudget, flopbudget, zeroslack, tol)
+    # Without a start the iteration begins at the unweighted fit. Its iterative
+    # solvers stop at a tolerance, so start them from the covariant start of
+    # `symcover`.
+    xfit = nothing
+    if x0 === nothing && (use_lsqr || use_woodbury)
+        xfit = zeros(T, n)
+        _sym_unconstrained_log!(xfit, f -> foreach_support_sym((i, j, v) -> f(i - o, j - o, log(T(v))), A))
+    end
+    α, stats = _abslog2_auglag(sys, x0; θ, maxouter, maxiter, linsolve, boost, fillbudget, flopbudget, zeroslack,
+                               tol, xfit)
     if polish && !stats.converged && maxouter > 0
         α, certified, nsteps, kkt = _polish_symcover(α, supp; multipliers=stats.multipliers,
                                                      budgets=(; fillbudget, flopbudget))
@@ -2324,8 +2336,19 @@ function _cover_min_abslog2(A::AbstractMatrix; start=nothing, boost::Bool=true,
         end
         s0
     end
+    # Without a start the iteration begins at the unweighted fit. Its iterative
+    # solvers stop at a tolerance, so start them from the covariant start of
+    # `cover`, shifted along the gauge `v0` (which leaves every residual of the
+    # support unchanged) to satisfy the gauge condition `v0ᵀx = 0` exactly.
+    xfit = nothing
+    if x0 === nothing && (use_lsqr || use_grid)
+        α, β, _, _ = _covariant_start_log(flat_support(A, T), axr, axc, T)
+        xfit = vcat(α, β)
+        nv = dot(v0, v0)
+        iszero(nv) || (xfit .-= (dot(v0, xfit) / nv) .* v0)
+    end
     x, stats = _abslog2_auglag(sys, x0; θ, maxouter, maxiter, linsolve,
-                               boost=boost && !tt, fillbudget, flopbudget, zeroslack, tol)
+                               boost=boost && !tt, fillbudget, flopbudget, zeroslack, tol, xfit)
     if polish && !stats.converged && maxouter > 0
         x, certified, nsteps, kkt = _polish_cover(x, supp, m; multipliers=stats.multipliers,
                                                   budgets=(; fillbudget, flopbudget))
