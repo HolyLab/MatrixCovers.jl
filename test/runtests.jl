@@ -41,6 +41,7 @@ include("helpers.jl")               # isbalanced, covaries, PENALTIES
     include("extensions.jl")        # JuMP/HiGHS and Ipopt solvers, missing-extension hints
     include("unitful.jl")           # dimensional covers via the Unitful extension
     include("invariants.jl")        # shared conventions checked across every notion
+    include("stats_display.jl")     # show methods of the solver statistics
 
     Aqua.test_all(MatrixCovers)
 

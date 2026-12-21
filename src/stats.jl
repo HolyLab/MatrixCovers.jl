@@ -430,3 +430,216 @@ converged(s::MultistartStats) = converged(_selected(s))
 iterations(s::MultistartStats) = iterations(_selected(s))
 residual(s::MultistartStats) = residual(_selected(s))
 tolerance(s::MultistartStats) = tolerance(_selected(s))
+
+# Display. The two-argument `show` prints one line, for use inside containers
+# and interpolation; the `text/plain` form prints the outcome, the residual and
+# tolerance, the documented counts, and a short summary of the linear algebra.
+
+# Values are shown to a few significant digits; display needs no more than Float64.
+_g(x, digits=3) = round(Float64(x); sigdigits=digits)
+
+_plural(n, word, plural=word * "s") = string(n, " ", n == 1 ? word : plural)
+
+_vs_tol(r, t) = string(_g(r), " (tol ", _g(t), ")")
+
+# `name{T}` for the stats types parametrized by their working type.
+_typelabel(s) = string(nameof(typeof(s)))
+_typelabel(s::Union{ActiveSetStats{T},AugmentedLagrangianStats{T},PowerMeanStats{T},
+                    BalancedCoverStats{T}}) where {T} = string(nameof(typeof(s)), "{", T, "}")
+
+function _show_fields(io::IO, header::AbstractString, fields)
+    print(io, header)
+    w = maximum(f -> textwidth(first(f)), fields; init=0)
+    for (label, value) in fields
+        print(io, "\n  ", rpad(label, w), "  ", value)
+    end
+    return nothing
+end
+
+function _show_oneline(io::IO, s::AbstractCoverStats, status, rlabel)
+    print(io, nameof(typeof(s)), "(", status, ", ", rlabel, " ", _g(residual(s)), ", tol ",
+          _g(tolerance(s)), ", ", _plural(iterations(s), "iteration"), ")")
+    return nothing
+end
+
+# "5 :stable, 4 :decrease", in order of first appearance.
+_counts(syms) = join((string(count(==(k), syms), " ", repr(k)) for k in unique(syms)), ", ")
+
+function _linalg_summary(s::Union{AugmentedLagrangianStats,LeastSquaresStats})
+    parts = [repr(s.linsolve)]
+    s isa AugmentedLagrangianStats && push!(parts, _plural(s.nsolves, "solve"))
+    s.lsqriters > 0 && push!(parts, string(s.lsqriters, " LSQR iterations"))
+    s.cgiters > 0 && push!(parts, string(s.cgiters, " CG iterations"))
+    str = join(parts, ", ")
+    if s.precond !== :none
+        str *= string("; preconditioner ", repr(s.precond))
+        if s isa AugmentedLagrangianStats && s.nrefactor > 0
+            str *= string(", ", _plural(s.nrefactor, "factorization"))
+        end
+    end
+    return str
+end
+
+## ActiveSetStats
+
+function _activeset_summary(p::ActiveSetStats)
+    str = string(p.certified ? "certified" : "not certified", " after ", _plural(p.nsteps, "step"))
+    p.certified || return str
+    return string(str, "; primal ", _vs_tol(p.primal, p.ptol), ", dual ", _vs_tol(p.dual, p.dtol))
+end
+
+Base.show(io::IO, p::ActiveSetStats) = print(io, "ActiveSetStats(", _activeset_summary(p), ")")
+
+function Base.show(io::IO, ::MIME"text/plain", p::ActiveSetStats)
+    header = string(_typelabel(p), ": ", p.certified ? "certified" : "not certified", " after ",
+                    _plural(p.nsteps, "step"))
+    fields = p.certified ? ["primal" => _vs_tol(p.primal, p.ptol), "dual" => _vs_tol(p.dual, p.dtol)] :
+             Pair{String,String}[]
+    return _show_fields(io, header, fields)
+end
+
+## AugmentedLagrangianStats
+
+function _status(s::AugmentedLagrangianStats)
+    s.polish === nothing && return s.converged ? "converged" : "not converged"
+    return s.converged ? "converged (certified by the active-set finish)" :
+           "not converged (active-set finish not certified)"
+end
+
+Base.show(io::IO, s::AugmentedLagrangianStats) =
+    _show_oneline(io, s, s.converged ? "converged" : "not converged", "residual")
+
+function Base.show(io::IO, ::MIME"text/plain", s::AugmentedLagrangianStats)
+    fields = Pair{String,String}[]
+    if isempty(s.kkt)
+        push!(fields, "updates" => "0 multiplier updates (tol $(_g(s.tol)))")
+    else
+        push!(fields, "KKT residual" => _vs_tol(last(s.kkt), s.tol))
+        push!(fields, "updates" => string(_plural(s.nouter, "multiplier update"), ": KKT from ",
+                                          _g(first(s.kkt)), ", penalty weight ", _g(first(s.θs)),
+                                          " → ", _g(last(s.θs))))
+        push!(fields, "inner exits" => _counts(s.exits))
+    end
+    s.polish === nothing || push!(fields, "active set" => _activeset_summary(s.polish))
+    push!(fields, "linsolve" => _linalg_summary(s))
+    return _show_fields(io, string(_typelabel(s), ": ", _status(s)), fields)
+end
+
+## LeastSquaresStats
+
+Base.show(io::IO, s::LeastSquaresStats) = print(io, "LeastSquaresStats(", _linalg_summary(s), ")")
+
+Base.show(io::IO, ::MIME"text/plain", s::LeastSquaresStats) =
+    _show_fields(io, "LeastSquaresStats: one linear least-squares solve",
+                 ["linsolve" => _linalg_summary(s)])
+
+## PowerMeanStats
+
+Base.show(io::IO, s::PowerMeanStats) =
+    _show_oneline(io, s, s.converged ? "converged" : "not converged", "imbalance")
+
+function Base.show(io::IO, ::MIME"text/plain", s::PowerMeanStats)
+    fields = ["imbalance" => _vs_tol(s.imbalance, s.tol),
+              "iterations" => string(_plural(s.nsweeps, "power-mean update"), ", ",
+                                     _plural(s.nnewton, "Newton step"))]
+    push!(fields, "polish" => (s.npolish == 0 ? "did not run" :
+                               string(_plural(s.npolish, "pass", "passes"), ", largest shift ",
+                                      _g(s.shift))))
+    if s.linsolve !== :none
+        push!(fields, "linsolve" => string(repr(s.linsolve), ", ",
+                                           _plural(s.nfactor, "factorization"), ", ",
+                                           _plural(s.npasses, "pass", "passes"),
+                                           " over the support"))
+    end
+    return _show_fields(io, string(_typelabel(s), ": ", s.converged ? "converged" : "not converged"),
+                        fields)
+end
+
+## BalancedCoverStats
+
+_status(s::BalancedCoverStats) = s.converged ? "converged" : s.stalled ? "stalled" : "not converged"
+
+Base.show(io::IO, s::BalancedCoverStats) = _show_oneline(io, s, _status(s), "gradnorm")
+
+function Base.show(io::IO, ::MIME"text/plain", s::BalancedCoverStats)
+    status = s.converged ? "converged" :
+             s.stalled ? "stalled (not converged)" : "not converged (reached maxiter)"
+    newton = _plural(s.nnewton, "Newton step")
+    isnan(s.step) || (newton *= string(", last step ", _g(s.step)))
+    blocks = _plural(s.nblocks, "fully indecomposable block")
+    s.maxbalanced && (blocks *= ", max-balanced")
+    fields = ["gradnorm" => _vs_tol(s.gradnorm, s.tol),
+              "iterations" => newton,
+              "active set" => string(_plural(s.nactivations, "activation"), ", ",
+                                     _plural(s.nreleases, "release"), ", ", s.nactive,
+                                     " active at the solution"),
+              "blocks" => blocks]
+    s.linsolve === :none ||
+        push!(fields, "linsolve" => string(repr(s.linsolve), ", ", _plural(s.nfactor, "factorization")))
+    return _show_fields(io, string(_typelabel(s), ": ", status), fields)
+end
+
+## ExternalSolverStats
+
+function Base.show(io::IO, s::ExternalSolverStats)
+    isempty(s.status) && return print(io, "ExternalSolverStats(", s.solver, ", 0 stages)")
+    print(io, "ExternalSolverStats(", s.solver, ": ", join(s.status, ", "))
+    isempty(s.solvetime) || print(io, "; ", _g(sum(s.solvetime)), " s")
+    print(io, ")")
+    return nothing
+end
+
+function Base.show(io::IO, ::MIME"text/plain", s::ExternalSolverStats)
+    n = length(s.status)
+    print(io, "ExternalSolverStats: ", s.solver, ", ", _plural(n, "stage"),
+          n == 0 ? "" : converged(s) ? ", all solved" : ", not all solved")
+    n == 0 && return nothing
+    cols = [["stage"; string.(1:n)],
+            ["status"; string.(s.status)],
+            ["objective"; string.(_g.(s.objective, 6))],
+            ["iterations"; string.(s.niters)],
+            ["time (s)"; string.(_g.(s.solvetime))]]
+    widths = [maximum(textwidth, c) for c in cols]
+    for row in 1:(n + 1)
+        # The status column is left-aligned, the numeric columns right-aligned.
+        print(io, "\n  ", lpad(cols[1][row], widths[1]), "  ", rpad(cols[2][row], widths[2]))
+        for (c, w) in zip(cols[3:end], widths[3:end])
+            print(io, "  ", lpad(c[row], w))
+        end
+    end
+    return nothing
+end
+
+## MultistartStats
+
+function Base.show(io::IO, s::MultistartStats)
+    print(io, "MultistartStats(selected ", repr(s.labels[s.selected]), " of ",
+          _plural(length(s.labels), "start"), "; ")
+    show(io, _selected(s))
+    print(io, ")")
+    return nothing
+end
+
+function Base.show(io::IO, ::MIME"text/plain", s::MultistartStats)
+    n = length(s.labels)
+    print(io, "MultistartStats: ", _plural(n, "refined start"), ", selected ",
+          repr(s.labels[s.selected]))
+    isempty(s.failed) || print(io, "; ", length(s.failed), " failed: ", join(repr.(s.failed), ", "))
+    # With `:limit`, show the first starts and the selected one.
+    nshow = 10
+    rows = get(io, :limit, false)::Bool && n > nshow + 1 ?
+           sort!(unique!([1:nshow; s.selected])) : collect(1:n)
+    labels = [repr(s.labels[i]) for i in rows]
+    objs = [string(_g(s.objectives[i], 6)) for i in rows]
+    wl, wo = maximum(textwidth, labels), maximum(textwidth, objs)
+    prev = 0
+    for (k, i) in pairs(rows)
+        i > prev + 1 && print(io, "\n    ⋮")
+        print(io, "\n  ", i == s.selected ? "* " : "  ", rpad(labels[k], wl), "  ", lpad(objs[k], wo),
+              "  ")
+        show(io, s.stats[i])
+        prev = i
+    end
+    rows[end] < n && print(io, "\n    ⋮ (", n - rows[end], " more)")
+    return nothing
+end
