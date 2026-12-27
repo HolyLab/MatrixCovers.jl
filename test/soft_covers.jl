@@ -450,6 +450,22 @@ end
     # representative is the one reported.
     @test first(soft_symcover(AbsLog{2}(), [0 1; 1 0])) ≈ [1.0, 1.0]
 
+    # On complete bipartite support the start of the `:lsqr` path is already the
+    # minimizer, and the system is singular, so the solve must not step away from it.
+    # Only the products on the support are determined.
+    rng = StableRNG(41)
+    for T in (Float64, BigFloat), k in 2:6
+        M = exp.(3 .* T.(randn(rng, k, k + 1)))
+        B = [zeros(T, k, k) M; M' zeros(T, k + 1, k + 1)]
+        products(a) = (a * a')[1:k, k+1:end]
+        ad = first(soft_symcover(AbsLog{2}(), B; linsolve=:dense))
+        for kwargs in ((;), (; fillbudget=0))    # both preconditioners
+            al = first(soft_symcover(AbsLog{2}(), B; linsolve=:lsqr, kwargs...))
+            @test products(al) ≈ products(ad) rtol=1e-10
+        end
+        @test products(first(soft_symcover(AbsLog{2}(), sparse(B)))) ≈ products(ad) rtol=1e-10
+    end
+
     # The `:lsqr` and dense paths solve the same problem.
     @test first(soft_symcover(AbsLog{2}(), sym_zeros; linsolve=:lsqr)) ≈
           first(soft_symcover(AbsLog{2}(), sym_zeros; linsolve=:dense)) rtol=1e-6

@@ -457,7 +457,8 @@ _lsqr_atol(::Type{T}) where {T} = 5000 * eps(T)
 
 # Matrix-free LSQR for `min norm(M*x-b)`, warm-started from `x0`. The stopping
 # test uses the normal-equations residual estimated from the bidiagonalization.
-# Returns `(x, iters)`.
+# `M` must have norm at least about one, as the test of `x0` assumes. Returns
+# `(x, iters)`.
 function _lsqr(Amul!, Atmul!, b::AbstractVector{T}, x0::AbstractVector{T};
                atol=_lsqr_atol(T), maxiter::Int=2 * (length(b) + length(x0)) + 100) where {T}
     x = copy(x0)
@@ -476,7 +477,13 @@ function _lsqr(Amul!, Atmul!, b::AbstractVector{T}, x0::AbstractVector{T};
     ϕbar = β
     rdiagbar = α
     anorm2 = α^2          # Frobenius norm² of the lower bidiagonal ≈ ‖M‖²
-    (iszero(β) || iszero(α)) && return x, 0   # x0 already optimal
+    # `α` is the normal-equations residual of `x0` relative to `norm(M*x0-b)`. At
+    # the roundoff level `v` is noise, and where `M` is singular (bipartite support)
+    # it can lie near the null space, along which the first step is unbounded. All
+    # callers have `norm(M) ≳ 1`: every column of the weighted residual operator has
+    # norm at least one, and each preconditioner matches the diagonal of its normal
+    # matrix up to the ridge.
+    (iszero(β) || α <= _lsqr_atol(T)) && return x, 0   # x0 already optimal
     iters = 0
     for k in 1:maxiter
         iters = k
