@@ -118,6 +118,22 @@
         end
     end
 
+    # Rows joined to the others only by negligible weights make the Newton matrix
+    # singular up to roundoff, which can exceed the smallest ridge.
+    @testset "weakly joined rows with the sparse factorization" begin
+        V = sparse(SymTridiagonal([0.01, 100, 100, 1], [1e-9, 1e-15, 1e-11]))
+        a, b, stats = noise_cover(V; linsolve=:cholesky)
+        @test MatrixCovers.converged(stats)
+        @test stats.linsolve === :cholesky
+        @test stats.nfactor > stats.nnewton
+        rs, cs = noise_sums(V, a, b)
+        @test rs ≈ fill(4, 4)
+        @test cs ≈ fill(4, 4)
+        ad, bd, _ = noise_cover(V; linsolve=:dense)
+        W, Wd = V ./ (a .* b') .^ 2, V ./ (ad .* bd') .^ 2
+        @test W ≈ Wd
+    end
+
     @testset "generic axes" begin
         rng = StableRNG(3)
         V = rand(rng, 6, 9) .+ 0.05
