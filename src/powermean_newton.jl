@@ -399,12 +399,9 @@ function _powermean_direction!(d, ls::PowerMeanLinsolve{T}, sys::PowerMeanSystem
             a == b && continue
             nzv[ls.epos[e]] = (pinned[a] || pinned[b]) ? zero(T) : p * sys.mult[e] * W[e]
         end
-        for q in 1:N
-            nzv[ls.dpos[q]] = pinned[q] ? one(T) : dg[q] + ridge
-        end
-        factorize!(ls.F, M)
+        nfactor = _powermean_factorize!(ls.F, M, ls.dpos, dg, pinned, ridge)
         solve!(d, ls.F, CHOLMOD_A, f)
-        return 1, 1
+        return 1, nfactor
     end
     # Conjugate gradients from `d = 0`; pinned unknowns keep a zero step since
     # their residual starts and stays zero.
@@ -440,6 +437,38 @@ function _powermean_direction!(d, ls::PowerMeanLinsolve{T}, sys::PowerMeanSystem
     η = min(one(T) / 2, sqrt(imb))
     _pcg!(Hmul!, d, dg, f, r, z, dd, Ad, 2N + 100, η * norm(f))
     return nmul[], 0
+end
+
+# Factorize the Hessian with `ridge` added to its diagonal, increasing the ridge
+# until the factorization succeeds. Returns the number of factorizations.
+#
+# In exact arithmetic the Hessian is positive definite once the pinned unknowns are
+# removed. In floating point, a cluster of unknowns joined to the rest only by
+# negligible weights makes it singular up to roundoff, and the factorization then
+# succeeds only if the ridge exceeds the roundoff of the factorization itself. That
+# roundoff is not known in advance, and an unnecessarily large ridge distorts the
+# Newton step. The ridge therefore starts small and grows by the factor
+# `POWERMEAN_RIDGE_GROWTH` after each failure. After `POWERMEAN_RIDGE_MAXITER`
+# increases, the `PosDefException` is rethrown.
+#
+# On entry `M` holds the off-diagonal entries; its diagonal, at the positions
+# `dpos`, is set here to `dg + ridge`, or to one for pinned unknowns.
+function _powermean_factorize!(F, M, dpos, dg, pinned, ridge::T) where {T}
+    nzv = nonzeros(M)
+    nfactor = 0
+    while true  # limited by POWERMEAN_RIDGE_MAXITER, see below
+        for q in _eachindex(dpos, dg, pinned)
+            nzv[dpos[q]] = pinned[q] ? one(T) : dg[q] + ridge
+        end
+        nfactor += 1
+        try
+            factorize!(F, M)
+            return nfactor
+        catch err
+            (err isa LinearAlgebra.PosDefException && nfactor <= POWERMEAN_RIDGE_MAXITER) || rethrow()
+        end
+        ridge *= POWERMEAN_RIDGE_GROWTH
+    end
 end
 
 # Damped Newton iteration from `x` on the objective of `sys`, with Armijo
@@ -508,6 +537,8 @@ function _powermean_newton!(x0::Vector{T}, sys::PowerMeanSystem{T}, p::T, maxite
 end
 
 const POWERMEAN_NEWTON_NBACKTRACK = 40
+const POWERMEAN_RIDGE_MAXITER = 8
+const POWERMEAN_RIDGE_GROWTH = 4
 const POWERMEAN_ARMIJO = 1e-4
 const POWERMEAN_NOISE = 64
 const POWERMEAN_MAXSTEP = 64
