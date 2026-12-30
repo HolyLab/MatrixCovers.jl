@@ -672,7 +672,7 @@ end
     singletons(vals) = Matrix(sparse(1:length(vals), 1:length(vals), float.(vals)))  # k singleton components
     block2(k) = cat(([2.0+i i; i 3.0+i] for i in 1:k)...; dims = (1, 2))              # k dense 2×2 components
     for M in (singletons([4.0, 9.0, 1.0]), singletons(1.0:6.0), block2(3), block2(6))
-        ad, bd = cover_min(AbsLog{2}(), M; linsolve = :dense)   # ridge lifts the unpinned gauges
+        ad, bd = cover_min(AbsLog{2}(), M; linsolve = :dense)   # one gauge term per component
         al, bl = cover_min(AbsLog{2}(), M; linsolve = :lsqr)
         @test iscover(ad, bd, M; atol=1e-8)
         @test iscover(al, bl, M; atol=1e-8)
@@ -683,6 +683,39 @@ end
     D = Diagonal([4.0, 9.0, 1.0])
     a, b = cover_min(AbsLog{2}(), D)
     @test cover_objective(AbsLog{2}(), a, b, Matrix(D)) ≈ 0.0 atol = 1e-10
+end
+
+@testset "MMC null components of the support" begin
+    nullc = MatrixCovers._null_components
+    # Path 1–2–3 is bipartite, triangle 4–5–6 is an odd cycle, unknown 7 has no entry.
+    edges = [(1, 2), (2, 3), (4, 5), (5, 6), (4, 6)]
+    s, groups = nullc(edges, 1.0, 7)
+    @test sort.(groups) == [[1, 2, 3]]
+    @test s[1:3] == [1, -1, 1]
+    # A diagonal entry leaves no null vector.
+    @test isempty(last(nullc([(1, 2), (2, 2)], 1.0, 2)))
+    # Difference residuals `x[p] - x[q]` are constant on every component.
+    s, groups = nullc(edges, -1.0, 7)
+    @test sort(sort.(groups)) == [[1, 2, 3], [4, 5, 6]]
+    @test all(s[p] == s[first(g)] for g in groups for p in g)
+
+    # Two bipartite components of a symmetric matrix: every solver reports the
+    # factors of each block alone.
+    bip(M) = [zeros(size(M, 1), size(M, 1)) M; M' zeros(size(M, 2), size(M, 2))]
+    M1 = [1.0 4.0 2.0; 3.0 1.0 5.0]
+    M2 = [2.0 7.0; 1.0 3.0]
+    A = cat(bip(M1), bip(M2); dims=(1, 2))
+    for linsolve in (:dense, :lsqr)
+        ref = vcat(first(soft_symcover(AbsLog{2}(), bip(M1); linsolve)),
+                   first(soft_symcover(AbsLog{2}(), bip(M2); linsolve)))
+        @test first(soft_symcover(AbsLog{2}(), A; linsolve)) ≈ ref rtol=1e-10
+        @test first(soft_symcover(AbsLog{2}(), A; linsolve)) ≈ first(soft_symcover(AbsLog{2}(), A; linsolve=:dense)) rtol=1e-10
+        ref = vcat(first(symcover_min(AbsLog{2}(), bip(M1); linsolve)),
+                   first(symcover_min(AbsLog{2}(), bip(M2); linsolve)))
+        a = first(symcover_min(AbsLog{2}(), A; linsolve))
+        @test a ≈ ref rtol=1e-6
+        @test iscover(a, A)
+    end
 end
 
 @testset "MMC block-diagonal assembly consistency" begin
@@ -928,13 +961,15 @@ end
     end
 
     # The penalty cap grows with precision, so a wider type converges to its
-    # own tolerance instead of stopping at the `Float64` cap.
+    # own tolerance instead of stopping at the `Float64` cap. The `:lsqr` path
+    # needs a penalty above that cap to drain the (1,2) multiplier; the exact
+    # dense solve drains it at a lower penalty.
     for linsolve in (:dense, :lsqr)
         h, s = @test_nowarn MatrixCovers._symcover_min_abslog2(Double64.(H); linsolve)
         @test eltype(h) === Double64
         @test s.converged
         @test s.kkt[end] <= 1000 * eps(Double64)
-        @test s.θs[end] > 1e8
+        linsolve === :lsqr && @test s.θs[end] > 1e8
         @test h[1]^2 ≈ H[1, 1] rtol=1e-25
         @test h[2]^2 ≈ H[2, 2] rtol=1e-25
     end
