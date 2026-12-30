@@ -450,6 +450,29 @@ end
     # representative is the one reported.
     @test first(soft_symcover(AbsLog{2}(), [0 1; 1 0])) ≈ [1.0, 1.0]
 
+    # Complete bipartite support makes the system singular: the dense normal matrix
+    # has a null vector, and the start of the `:lsqr` path is already the minimizer.
+    # Every solver reports the balanced representative, the one `soft_cover` gives
+    # for the off-diagonal block, and the rescaled matrix is covariant.
+    rng = StableRNG(41)
+    for T in (Float64, BigFloat), k in 2:6
+        M = exp.(3 .* T.(randn(rng, k, k + 1)))
+        B = [zeros(T, k, k) M; M' zeros(T, k + 1, k + 1)]
+        ad = first(soft_symcover(AbsLog{2}(), B; linsolve=:dense))
+        @test ad ≈ vcat(scales(soft_cover(AbsLog{2}(), M))...) rtol=1e-10
+        for kwargs in ((;), (; fillbudget=0))    # both preconditioners
+            @test first(soft_symcover(AbsLog{2}(), B; linsolve=:lsqr, kwargs...)) ≈ ad rtol=1e-10
+        end
+        @test first(soft_symcover(AbsLog{2}(), sparse(B))) ≈ ad rtol=1e-10
+        d = exp.(2 .* T.(randn(rng, 2k + 1)))
+        BD = d .* B .* d'
+        for linsolve in (:dense, :lsqr)
+            a = first(soft_symcover(AbsLog{2}(), B; linsolve))
+            aD = first(soft_symcover(AbsLog{2}(), BD; linsolve))
+            @test BD ./ (aD * aD') ≈ B ./ (a * a') rtol=1e-10
+        end
+    end
+
     # The `:lsqr` and dense paths solve the same problem.
     @test first(soft_symcover(AbsLog{2}(), sym_zeros; linsolve=:lsqr)) ≈
           first(soft_symcover(AbsLog{2}(), sym_zeros; linsolve=:dense)) rtol=1e-6

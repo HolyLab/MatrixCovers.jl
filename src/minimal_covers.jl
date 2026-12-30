@@ -457,7 +457,8 @@ _lsqr_atol(::Type{T}) where {T} = 5000 * eps(T)
 
 # Matrix-free LSQR for `min norm(M*x-b)`, warm-started from `x0`. The stopping
 # test uses the normal-equations residual estimated from the bidiagonalization.
-# Returns `(x, iters)`.
+# `M` must have norm at least about one, as the test of `x0` assumes. Returns
+# `(x, iters)`.
 function _lsqr(Amul!, Atmul!, b::AbstractVector{T}, x0::AbstractVector{T};
                atol=_lsqr_atol(T), maxiter::Int=2 * (length(b) + length(x0)) + 100) where {T}
     x = copy(x0)
@@ -476,7 +477,13 @@ function _lsqr(Amul!, Atmul!, b::AbstractVector{T}, x0::AbstractVector{T};
     ϕbar = β
     rdiagbar = α
     anorm2 = α^2          # Frobenius norm² of the lower bidiagonal ≈ ‖M‖²
-    (iszero(β) || iszero(α)) && return x, 0   # x0 already optimal
+    # `α` is the normal-equations residual of `x0` relative to `norm(M*x0-b)`. At
+    # the roundoff level `v` is noise, and where `M` is singular (bipartite support)
+    # it can lie near the null space, along which the first step is unbounded. All
+    # callers have `norm(M) ≳ 1`: every column of the weighted residual operator has
+    # norm at least one, and each preconditioner matches the diagonal of its normal
+    # matrix up to the ridge.
+    (iszero(β) || α <= _lsqr_atol(T)) && return x, 0   # x0 already optimal
     iters = 0
     for k in 1:maxiter
         iters = k
@@ -550,7 +557,7 @@ struct SupportSystem{T,S}
     dfull::Vector{T}                # complete-support diagonal (`:woodbury` only)
     zedges::Vector{Tuple{Int,Int}}  # zero set, as pairs of unknowns (`:woodbury` only)
     U::Matrix{T}                    # low-rank block of `B + v0·v0ᵀ = C + U·Uᵀ` (Woodbury grid only)
-    v0::Vector{T}                   # gauge: dense adds `v0·v0ᵀ`, LSQR appends the row `v0ᵀx = 0`
+    v0::Vector{T}                   # gauge row `v0ᵀx = 0` appended by LSQR (dense solves use `_null_components`)
     function SupportSystem{T,S}(N, supp, symmetric, hassupp, dfull, zedges, U, v0) where {T,S}
         return new{T,S}(N, supp, symmetric, hassupp, dfull, zedges, U, v0)
     end
@@ -1311,6 +1318,88 @@ end
 
 _precond_pattern(::Type{T}, ::Union{Grid,DiffGrid}, v0, N::Int, mult) where {T} = spzeros(T, 0, 0)
 
+# Null space of the residual operator `x -> x[p] + qsign*x[q]` over the support
+# `edges` of `N` unknowns. A connected component contributes one null vector, with
+# entries `s[q] = -qsign*s[p]` along every edge, when those signs agree around every
+# cycle: for `qsign = 1`, when the component is bipartite with no diagonal entry;
+# for `qsign = -1`, always. Returns `(s, groups)`, where each element of `groups`
+# lists the unknowns of one such component and `s` holds their entries (±1).
+function _null_components(edges::AbstractVector{Tuple{Int,Int}}, qsign, N::Int)
+    deg = zeros(Int, N)
+    for (p, q) in edges
+        deg[p] += 1
+        p == q || (deg[q] += 1)
+    end
+    ptr = Vector{Int}(undef, N + 1)
+    ptr[1] = 1
+    for p in 1:N
+        ptr[p+1] = ptr[p] + deg[p]
+    end
+    adj = Vector{Int}(undef, ptr[N+1] - 1)
+    next = ptr[1:N]
+    for (p, q) in edges
+        adj[next[p]] = q
+        next[p] += 1
+        if p != q
+            adj[next[q]] = p
+            next[q] += 1
+        end
+    end
+    flip = qsign > 0
+    s = zeros(Int8, N)
+    groups = Vector{Int}[]
+    members = Int[]
+    stack = Int[]
+    for r in 1:N
+        (s[r] != 0 || deg[r] == 0) && continue
+        empty!(members)
+        s[r] = 1
+        push!(stack, r)
+        consistent = true
+        while !isempty(stack)
+            p = pop!(stack)
+            push!(members, p)
+            sq = flip ? -s[p] : s[p]
+            for k in ptr[p]:ptr[p+1]-1
+                q = adj[k]
+                if s[q] == 0
+                    s[q] = sq
+                    push!(stack, q)
+                elseif s[q] != sq
+                    consistent = false   # an odd cycle or, for `qsign = 1`, a diagonal entry
+                end
+            end
+        end
+        consistent && push!(groups, copy(members))
+    end
+    return s, groups
+end
+
+# Apply the balance convention of the asymmetric covers to each connected component
+# of the symmetric support that is bipartite with no diagonal entry: shift `α` by
+# `+c` on one side and `-c` on the other, which leaves every product on the support
+# unchanged, so that `∑ nza[p]*α[p]` is equal on the two sides. `nza[p]` counts the
+# support entries of row `p`. Only an edge list can hold such a component: a
+# Woodbury grid allows at most `n ÷ 4` zeros per row, and a bipartite component
+# leaves at least `n ÷ 2` zeros in one of its rows.
+function _balance_null_components!(α::AbstractVector{T}, supp::EdgeList, nza::AbstractVector{<:Integer}) where {T}
+    Base.require_one_based_indexing(α, nza)
+    s, groups = _null_components(supp.edges, supp.qsign, length(α))
+    for g in groups
+        num = zero(T)
+        den = 0
+        for p in g
+            num -= s[p] * nza[p] * α[p]
+            den += nza[p]
+        end
+        c = num / den
+        for p in g
+            α[p] += s[p] * c
+        end
+    end
+    return α
+end
+
 # Scale-relative ridge for a positive-definite preconditioner.
 _precond_ridge(dmax::T) where {T} = (dmax > 0 ? dmax : oneunit(T)) * sqrt(eps(T))
 
@@ -1465,6 +1554,9 @@ function _abslog2_auglag(sys::SupportSystem{T}, x0;
     ne = supp isa EdgeList ? length(supp.edges) : 0
     use_lsqr = linsolve === :lsqr
     use_precond = use_lsqr
+    # Null vectors of the dense normal matrix, one per group of unknowns.
+    nullsign, nullgroups = supp isa EdgeList && !use_lsqr && !use_cg_diff ?
+                           _null_components(supp.edges, supp.qsign, N) : (Int8[], Vector{Int}[])
     # The full-factor preconditioner is a CHOLMOD factorization, so other
     # element types use the forest preconditioner throughout.
     use_cholmod = T === Float64
@@ -1825,7 +1917,12 @@ function _abslog2_auglag(sys::SupportSystem{T}, x0;
             bscalel = weighted ? inv(2 * (θl - oneunit(T))) : zero(T)
             _assemble_difference!(f, vpat, x, θl, λ, bscalel, weighted, supp)
             if Bfact[] === nothing || prevθ[] != θl || vpat != prevpat
-                B = v0 * v0'
+                # Adding `s*sᵀ` for each null vector `s` makes `B` nonsingular,
+                # and since `f ⊥ s` the solution satisfies `sᵀx = 0`.
+                B = zeros(T, N, N)
+                for g in nullgroups, q in g, p in g
+                    B[p, q] += nullsign[p] * nullsign[q]
+                end
                 for (e, (p, q)) in enumerate(edges)
                     w = vpat[e] ? θl : oneunit(T)
                     B[p, p] += w
@@ -1835,15 +1932,9 @@ function _abslog2_auglag(sys::SupportSystem{T}, x0;
                         B[q, p] += qs * w
                     end
                 end
-                # A small scale-relative ridge lifts unpinned gauge directions.
                 # Support-free variables receive an identity row.
-                dmax = zero(T)
                 for p in 1:N
-                    dmax = max(dmax, B[p, p])
-                end
-                ridge = (dmax > 0 ? dmax : oneunit(T)) * eps(T)
-                for p in 1:N
-                    B[p, p] = sys.hassupp[p] ? B[p, p] + ridge : oneunit(T)
+                    sys.hassupp[p] || (B[p, p] = oneunit(T))
                 end
                 # Narrower types promote to Float64 before reaching this path,
                 # so anything else is wider than LAPACK handles.
@@ -2119,6 +2210,7 @@ function _symcover_min_abslog2(A::AbstractMatrix; start=nothing, boost::Bool=tru
                                       dual=T(kkt.dual), dtol=T(kkt.dtol))))
     end
     _warn_unconverged(fname, stats, maxouter)
+    supp isa EdgeList && _balance_null_components!(α, supp, nza)
     _check_representable(α, ip -> hassupp[ip], nothing, nothing, T, fname; gauge=false)
     # Dense scale vector matching cover/symcover; `similar(A, …)` is a SparseVector for sparse A.
     a = similar(Array{T}, ax)
